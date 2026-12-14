@@ -17,34 +17,36 @@
 //!
 //! 性能：UIA 偶尔卡 ~300ms。
 
-use super::url::normalize_url;
+use super::browsers::is_gecko_browser;
+use super::url::{normalize_url, pick_best_document_url};
 use crate::capture::focus::WindowInfo;
 
-/// 同步阻塞：从前台窗口抠 URL。前台已经换成别的进程时返回 None。
+/// Synchronously extracts the URL from the focused foreground window. Returns `None` if the
+/// foreground process changed before reading.
 pub(super) fn read_url(window: &WindowInfo) -> Option<String> {
     let expected_pid = window.pid;
-    // catch_unwind 防 COM 异常一路把进程带崩
-    std::panic::catch_unwind(move || get_url_via_uiautomation(expected_pid))
+    let is_gecko = is_gecko_browser(&window.app_name);
+    // catch_unwind prevents COM exceptions from crashing the capture service.
+    std::panic::catch_unwind(move || get_url_via_uiautomation(expected_pid, is_gecko))
         .ok()
         .flatten()
 }
 
-/// `expected_pid` 为 0 表示焦点没读到 pid，这时不核对。
-fn get_url_via_uiautomation(expected_pid: u32) -> Option<String> {
-    use uiautomation::patterns::{UILegacyIAccessiblePattern, UIValuePattern};
-    use uiautomation::types::{ControlType, Handle};
+/// `expected_pid == 0` skips the foreground PID verification when the focus source had no PID.
+fn get_url_via_uiautomation(expected_pid: u32, is_gecko: bool) -> Option<String> {
+    use uiautomation::types::{ControlType, Handle, TreeScope, UIProperty};
+    use uiautomation::variants::Variant;
     use uiautomation::UIAutomation;
     use winapi::um::winuser::{GetForegroundWindow, GetWindowThreadProcessId};
 
-    // SAFETY: 不收参数，只返回当前前台窗口的句柄，没有前台窗口时返回空指针
+    // SAFETY: GetForegroundWindow takes no arguments and returns HWND or null.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
         return None;
     }
-    // 读焦点和读网址之间用户可能已经切走。前台换了进程就不读，免得把别的窗口里的文字
-    // 记成这个浏览器的网址
+    // Verify the foreground window still belongs to the process captured by FocusSource.
     let mut pid: u32 = 0;
-    // SAFETY: hwnd 是上面刚拿到的非空句柄，&mut pid 指向本地变量
+    // SAFETY: `hwnd` is non-null above and `&mut pid` points to a local stack variable.
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if expected_pid != 0 && pid != 0 && pid != expected_pid {
         return None;
@@ -56,8 +58,8 @@ fn get_url_via_uiautomation(expected_pid: u32) -> Option<String> {
         .element_from_handle(Handle::from(hwnd_raw))
         .ok()?;
 
-    // 任何 Edit / Document 控件的 value 第一个能解析成 URL 的就用——见文件头注释里的设计说明。
-    let try_extract = |elem: &uiautomation::UIElement| -> Option<String> {
+    fn try_extract(elem: &uiautomation::UIElement) -> Option<String> {
+        use uiautomation::patterns::{UILegacyIAccessiblePattern, UIValuePattern};
         if let Ok(p) = elem.get_pattern::<UIValuePattern>() {
             if let Ok(v) = p.get_value() {
                 if let Some(u) = normalize_url(&v) {
@@ -78,39 +80,69 @@ fn get_url_via_uiautomation(expected_pid: u32) -> Option<String> {
             }
         }
         None
+    }
+
+    let scan_control_type =
+        |control_type: ControlType, depth: u32, timeout: u64| -> Option<String> {
+            let elements = automation
+                .create_matcher()
+                .from(window_element.clone())
+                .control_type(control_type)
+                .timeout(timeout)
+                .depth(depth)
+                .find_all()
+                .ok()?;
+            for el in elements {
+                if let Some(url) = try_extract(&el) {
+                    return Some(url);
+                }
+            }
+            None
+        };
+
+    let scan_documents = || -> Option<String> {
+        let docs = automation
+            .create_matcher()
+            .from(window_element.clone())
+            .control_type(ControlType::Document)
+            .timeout(2000)
+            .depth(50)
+            .find_all()
+            .ok()?;
+        let candidates: Vec<String> = docs.iter().filter_map(try_extract).collect();
+        pick_best_document_url(&candidates)
     };
 
-    // 先扫 Edit（地址栏几乎都是 Edit）
-    if let Ok(edits) = automation
-        .create_matcher()
-        .from(window_element.clone())
-        .control_type(ControlType::Edit)
-        .timeout(2000)
-        .depth(50)
-        .find_all()
-    {
-        for el in edits {
-            if let Some(url) = try_extract(&el) {
-                return Some(url);
+    if is_gecko {
+        // 1. Fast native COM lookup for Firefox / Gecko's address bar (`urlbar-input`), which may
+        //    be exposed as ComboBox (modern Firefox) or Edit (older Firefox / ESR / forks).
+        if let Ok(cond) = automation.create_property_condition(
+            UIProperty::AutomationId,
+            Variant::from("urlbar-input"),
+            None,
+        ) {
+            if let Ok(urlbar) = window_element.find_first(TreeScope::Descendants, &cond) {
+                if let Some(url) = try_extract(&urlbar) {
+                    return Some(url);
+                }
             }
         }
-    }
-
-    // 再扫 Document 兜底（少数浏览器版本把 URL 放在 Document 上）
-    if let Ok(docs) = automation
-        .create_matcher()
-        .from(window_element)
-        .control_type(ControlType::Document)
-        .timeout(2000)
-        .depth(50)
-        .find_all()
-    {
-        for el in docs {
-            if let Some(url) = try_extract(&el) {
-                return Some(url);
-            }
+        // 2. Shallow ComboBox fallback for Gecko forks that rename `urlbar-input`.
+        if let Some(url) = scan_control_type(ControlType::ComboBox, 15, 1500) {
+            return Some(url);
         }
+        // 3. Document fallback (skipping chrome://browser shell docs) for empty new-tab bars,
+        //    fullscreen/compact modes, or while the user is typing search text.
+        if let Some(url) = scan_documents() {
+            return Some(url);
+        }
+        // 4. Edit fallback for older Gecko versions.
+        return scan_control_type(ControlType::Edit, 50, 2000);
     }
 
-    None
+    // Chromium path: scan Edit first, then Document as fallback.
+    if let Some(url) = scan_control_type(ControlType::Edit, 50, 2000) {
+        return Some(url);
+    }
+    scan_documents()
 }

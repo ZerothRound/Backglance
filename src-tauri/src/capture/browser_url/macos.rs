@@ -1,86 +1,91 @@
-//! macOS: 通过 AppleScript 抠浏览器地址栏 URL。
+//! macOS: read the foreground browser tab URL.
 //!
-//! 设计：
-//!   1. 由 `app_name` 决定走哪条 AppleScript（Chromium 系 vs Safari）
-//!   2. 内嵌脚本字符串调 `/usr/bin/osascript -e <script>` —— 不走外部 .applescript
-//!      文件，免去打包资源 / dev-vs-release 路径分歧
-//!   3. 解析 stdout，复用路由层 `normalize_url`
-//!   4. osascript 失败（未授权 / 浏览器没开 / 无前窗）→ None
+//! - Safari & Chromium browsers (Chrome / Edge / Brave / Vivaldi / Opera / Arc / Chromium):
+//!   run `/usr/bin/osascript -e <script>` (requires macOS Automation permission).
+//! - Firefox & Gecko browsers (Firefox / Developer Edition / Nightly / ESR / Zen / LibreWolf /
+//!   Waterfox / Floorp / Tor Browser): Firefox has no AppleScript scripting dictionary, so
+//!   [`super::macos_ax::read_url_via_ax`] reads the URL via the macOS Accessibility API
+//!   (`AXUIElement`, requires Accessibility permission).
 //!
-//! Chromium 系（Chrome / Edge / Brave / Vivaldi / Opera / Arc / Chromium）：
-//!   `tell application "<APP>" to get URL of active tab of front window`
-//!
-//! Safari：
-//!   `tell application "Safari" to get URL of front document`
-//!
-//! Firefox 系（Firefox / Zen / LibreWolf / Waterfox）：**不支持** —— Firefox
-//! 不暴露 AppleScript URL 接口；返回 None，URL 关键词那一路自动跳过，app/标题
-//! 关键词仍然有效。
-//!
-//! 权限：第一次调会触发"自动化"权限弹框（System Settings → Privacy & Security
-//! → Automation），文案来自 Info.plist 的 `NSAppleEventsUsageDescription`。
-//! 用户拒绝 / 撤销 → osascript 非零退出 → 我们返回 None，与未实现时一致。
-//!
-//! 性能：osascript 启动 ~50–150ms（fork 子进程 + 解析 AS）。[`super::read_url`] 的调用方把它
-//! 放到后台线程；浏览器在前台时，每个 tick 调一次。
+//! Failures (missing permission, no open window, unsupported browser) return `None`.
 
 use std::process::Command;
 
+use super::browsers::is_gecko_browser;
 use super::url::normalize_url;
 use crate::capture::focus::WindowInfo;
 
 const OSASCRIPT: &str = "/usr/bin/osascript";
 
-/// 同步阻塞：按窗口的应用名选脚本，调 osascript 拿 URL。
-pub(super) fn read_url(window: &WindowInfo) -> Option<String> {
-    let script = build_script(&window.app_name)?;
-
-    let output = Command::new(OSASCRIPT)
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    normalize_url(raw.trim())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserKind {
+    Safari,
+    Chromium,
+    Gecko,
 }
 
-/// 根据 app_name 生成对应的 AppleScript。不支持的浏览器返回 None。
+fn classify_browser(app_name: &str) -> Option<BrowserKind> {
+    let lower = app_name.to_lowercase();
+    if lower.contains("safari") {
+        Some(BrowserKind::Safari)
+    } else if is_chromium_macos(&lower) {
+        Some(BrowserKind::Chromium)
+    } else if is_gecko_browser(app_name) {
+        Some(BrowserKind::Gecko)
+    } else {
+        None
+    }
+}
+
+/// Synchronously reads the URL from the focused browser window on a background thread.
+pub(super) fn read_url(window: &WindowInfo) -> Option<String> {
+    match classify_browser(&window.app_name)? {
+        BrowserKind::Gecko => super::macos_ax::read_url_via_ax(window),
+        BrowserKind::Safari | BrowserKind::Chromium => {
+            let script = build_script(&window.app_name)?;
+            let output = Command::new(OSASCRIPT)
+                .arg("-e")
+                .arg(&script)
+                .output()
+                .ok()?;
+
+            if !output.status.success() {
+                return None;
+            }
+
+            let raw = String::from_utf8_lossy(&output.stdout);
+            normalize_url(raw.trim())
+        }
+    }
+}
+
+/// Builds the AppleScript command for Safari or Chromium browsers. Returns `None` for Gecko or
+/// non-browser apps.
 fn build_script(app_name: &str) -> Option<String> {
     let lower = app_name.to_lowercase();
 
-    // Safari（含 Safari Technology Preview）
-    if lower.contains("safari") {
-        let target = if lower.contains("technology preview") {
-            "Safari Technology Preview"
-        } else {
-            "Safari"
-        };
-        return Some(format!(
-            r#"tell application "{target}" to get URL of front document"#
-        ));
-    }
-
-    // Chromium 系：直接拿 app_name 当 AppleScript 目标 app
-    // （macOS 上 app_name 通常就是 .app 显示名，比如 "Google Chrome" / "Brave Browser"）
-    if is_chromium_macos(&lower) {
-        return Some(format!(
+    match classify_browser(app_name)? {
+        BrowserKind::Safari => {
+            let target = if lower.contains("technology preview") {
+                "Safari Technology Preview"
+            } else {
+                "Safari"
+            };
+            Some(format!(
+                r#"tell application "{target}" to get URL of front document"#
+            ))
+        }
+        BrowserKind::Chromium => Some(format!(
             r#"tell application "{}" to get URL of active tab of front window"#,
             escape_applescript(app_name)
-        ));
+        )),
+        BrowserKind::Gecko => None,
     }
-
-    // Firefox 系不支持
-    None
 }
 
 fn is_chromium_macos(lower: &str) -> bool {
-    // 短词（edge/opera/arc）按独立词匹配，同 is_browser_app 的理由：
-    // 对误判的 app 发 AppleScript 会触发自动化授权弹窗 + 每 tick 白跑 osascript
+    // Match short words (`edge` / `opera` / `arc`) on word boundaries so unrelated apps like
+    // "Archive Utility" or "Ledger Live" never trigger macOS Automation prompts.
     lower.contains("chrome")
         || lower.contains("chromium")
         || lower.contains("brave")
@@ -90,8 +95,7 @@ fn is_chromium_macos(lower: &str) -> bool {
             .any(|w| super::browsers::name_has_word(lower, w))
 }
 
-/// AppleScript 字面量转义：反斜杠和双引号。
-/// app_name 由 xcap 提供，正常情况不含这些字符；防御性转义防 AS 注入。
+/// Escapes backslashes and double quotes for an AppleScript string literal.
 fn escape_applescript(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -133,10 +137,23 @@ mod tests {
     }
 
     #[test]
-    fn firefox_不支持() {
-        assert!(build_script("Firefox").is_none());
-        assert!(build_script("LibreWolf").is_none());
-        assert!(build_script("Zen Browser").is_none());
+    fn gecko_routes_to_ax_and_has_no_applescript() {
+        for name in [
+            "Firefox",
+            "Firefox Developer Edition",
+            "LibreWolf",
+            "Zen",
+            "Zen Browser",
+            "Waterfox",
+            "Floorp",
+            "Tor Browser",
+        ] {
+            assert_eq!(classify_browser(name), Some(BrowserKind::Gecko), "{name}");
+            assert!(
+                build_script(name).is_none(),
+                "{name} must not use AppleScript"
+            );
+        }
     }
 
     #[test]
@@ -147,6 +164,8 @@ mod tests {
 
     #[test]
     fn 非浏览器返回_none() {
+        assert_eq!(classify_browser("Slack"), None);
+        assert_eq!(classify_browser("Code"), None);
         assert!(build_script("Slack").is_none());
         assert!(build_script("Code").is_none());
     }
