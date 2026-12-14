@@ -1,0 +1,63 @@
+name: Windows Pre-release (Firefox Test)
+
+on:
+  push:
+    branches:
+      - feat/firefox-support
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-prerelease:
+    name: Build Windows x64 Pre-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build Windows NSIS installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$RUNNER_TEMP/tauri-win-prerelease.json"
+          {
+            "bundle": {
+              "targets": ["nsis"],
+              "createUpdaterArtifacts": false
+            }
+          }
+          EOF
+          npx tauri build --no-sign --config "$RUNNER_TEMP/tauri-win-prerelease.json"
+
+      - name: Publish Pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v0.14.0-firefox-test"
+          EXE=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe | head -n 1)
+          test -f "$EXE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$EXE" --clobber
+          else
+            gh release create "$TAG" "$EXE" \
+              --target "${{ github.sha }}" \
+              --prerelease \
+              --title "Backglance 0.14.0 (Firefox Windows Test)" \
+              --notes "Pre-release Windows x64 NSIS installer built from branch \`feat/firefox-support\` (\`${{ github.sha }}\`) for testing Firefox / Gecko website classification and privacy filtering."
+          fi
